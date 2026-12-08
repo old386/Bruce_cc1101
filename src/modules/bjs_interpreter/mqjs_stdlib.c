@@ -608,7 +608,7 @@ const JSClassDef js_ble_obj = JS_OBJECT_DEF("BLE", js_ble);
 /* NRF24 module */
 static const JSPropDef js_nrf24[] = {
     JS_CFUNC_DEF("begin", 1, native_nrf24Begin),
-    JS_CFU NC_DEF("send", 2, native_nrf24Send),
+    JS_CFUNC_DEF("send", 2, native_nrf24Send),
     JS_CFUNC_DEF("receive", 1, native_nrf24Receive),
     JS_CFUNC_DEF("setChannel", 1, native_nrf24SetChannel),
     JS_CFUNC_DEF("isConnected", 0, native_nrf24IsConnected),
