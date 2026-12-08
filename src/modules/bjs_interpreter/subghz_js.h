@@ -22,6 +22,14 @@ JSValue native_subghzSetFrequency(JSContext *ctx, JSValue *this_val, int argc, J
 JSValue native_subghzTxSetup(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv);
 JSValue native_subghzTxPulses(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv);
 JSValue native_subghzTxEnd(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv);
+JSValue native_subghzCcInit(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv);
+JSValue native_subghzGetRssi(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv);
+JSValue native_subghzWriteReg(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv);
+JSValue native_subghzReadReg(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv);
+JSValue native_subghzStrobe(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv);
+JSValue native_subghzSetModem(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv);
+JSValue native_subghzRxPacket(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv);
+JSValue native_subghzTxPacket(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv);
 
 #ifdef __cplusplus
 }
