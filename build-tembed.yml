@@ -1,0 +1,49 @@
+name: Build Bruce T-Embed CC1101
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'src/**'
+      - 'boards/**'
+      - 'platformio.ini'
+      - '.github/workflows/build-tembed.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout do fork
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache do PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            .pio
+          key: pio-tembed-${{ hashFiles('platformio.ini') }}
+          restore-keys: |
+            pio-tembed-
+
+      - name: Instalar PlatformIO
+        run: pip install -U platformio
+
+      - name: Compilar Bruce (lilygo-t-embed-cc1101)
+        run: pio run -e lilygo-t-embed-cc1101
+
+      - name: Publicar binario (.bin)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bruce_CC1101_Fork
+          path: |
+            .pio/build/lilygo-t-embed-cc1101/firmware.bin
+            .pio/build/lilygo-t-embed-cc1101/*.bin
+          retention-days: 30
