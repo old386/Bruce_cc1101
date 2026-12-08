@@ -432,6 +432,15 @@ const JSPropDef js_subghz[] = {
     JS_CFUNC_DEF("txSetup", 1, native_subghzTxSetup),
     JS_CFUNC_DEF("txPulses", 1, native_subghzTxPulses),
     JS_CFUNC_DEF("txEnd", 0, native_subghzTxEnd),
+    JS_CFUNC_DEF("ccInit", 1, native_subghzCcInit),
+    JS_CFUNC_DEF("getRssi", 0, native_subghzGetRssi),
+    JS_CFUNC_DEF("writeReg", 2, native_subghzWriteReg),
+    JS_CFUNC_DEF("readReg", 1, native_subghzReadReg),
+    JS_CFUNC_DEF("strobe", 1, native_subghzStrobe),
+    JS_CFUNC_DEF("setModem", 6, native_subghzSetModem),
+    JS_CFUNC_DEF("rxPacket", 1, native_subghzRxPacket),
+    JS_CFUNC_DEF("txPacket", 2, native_subghzTxPacket),
+
     JS_PROP_END,
 };
 
@@ -599,7 +608,7 @@ const JSClassDef js_ble_obj = JS_OBJECT_DEF("BLE", js_ble);
 /* NRF24 module */
 static const JSPropDef js_nrf24[] = {
     JS_CFUNC_DEF("begin", 1, native_nrf24Begin),
-    JS_CFUNC_DEF("send", 2, native_nrf24Send),
+    JS_CFU NC_DEF("send", 2, native_nrf24Send),
     JS_CFUNC_DEF("receive", 1, native_nrf24Receive),
     JS_CFUNC_DEF("setChannel", 1, native_nrf24SetChannel),
     JS_CFUNC_DEF("isConnected", 0, native_nrf24IsConnected),
