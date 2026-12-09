@@ -548,6 +548,15 @@ static const JSPropDef js_wifi[] = {
     JS_CFUNC_DEF("httpFetch", 2, native_httpFetch),
     JS_CFUNC_DEF("getMACAddress", 0, native_wifiMACAddress),
     JS_CFUNC_DEF("getIPAddress", 0, native_ipAddress),
+    JS_CFUNC_DEF("promiscStart", 2, native_wifiPromiscStart),
+    JS_CFUNC_DEF("promiscStop", 0, native_wifiPromiscStop),
+    JS_CFUNC_DEF("setChannel", 1, native_wifiSetChannel),
+    JS_CFUNC_DEF("promiscStats", 1, native_wifiPromiscStats),
+    JS_CFUNC_DEF("promiscRead", 1, native_wifiPromiscRead),
+    JS_CFUNC_DEF("setTargetMac", 1, native_wifiSetTargetMac),
+    JS_CFUNC_DEF("hunterRead", 0, native_wifiHunterRead),
+    JS_CFUNC_DEF("setMac", 1, native_wifiSetMac),
+    JS_CFUNC_DEF("rawTx", 2, native_wifiRawTx),
     JS_PROP_END,
 };
 
