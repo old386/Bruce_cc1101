@@ -400,4 +400,502 @@ JSValue native_ipAddress(JSContext *ctx, JSValue *this_val, int argc, JSValue *a
     }
     return JS_NULL;
 }
+#include <WiFi.h>
+#include <esp_wifi.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/portmacro.h>
+#include <cstdio>
+#include <cstring>
+
+// ============================================================================
+// EXTENSAO WI-FI PROMISCUO / HUNTER / RAW 802.11 PARA FORK BRUCE
+// ============================================================================
+
+static portMUX_TYPE g_wifi_pmux = portMUX_INITIALIZER_UNLOCKED;
+
+static const int WIFI_PROMISC_Q_SIZE = 32;
+static const int WIFI_PROMISC_RAW_MAX = 128;
+
+struct WifiPromiscFrame {
+    uint8_t ftype;
+    uint8_t fsub;
+    uint8_t ch;
+    int8_t rssi;
+    uint16_t fullLen;
+    uint16_t rawLen;
+    uint8_t isEapol;
+    uint8_t dst[6];
+    uint8_t src[6];
+    uint8_t bssid[6];
+    char ssid[33];
+    uint8_t raw[WIFI_PROMISC_RAW_MAX];
+};
+
+struct WifiPromiscStats {
+    bool active;
+    uint8_t ch;
+    uint32_t total;
+    uint32_t mgmt;
+    uint32_t data;
+    uint32_t ctrl;
+    uint32_t beacon;
+    uint32_t probe;
+    uint32_t deauth;
+    uint32_t disassoc;
+    uint32_t eapol;
+    uint32_t dropped;
+    int8_t lastRssi;
+    int8_t maxRssi;
+};
+
+struct WifiHunterState {
+    bool enabled;
+    uint8_t mac[6];
+    uint32_t pkts;
+    int8_t rssi;
+    int8_t maxRssi;
+    uint8_t ch;
+    uint32_t lastMs;
+};
+
+static WifiPromiscFrame g_wifi_q[WIFI_PROMISC_Q_SIZE];
+static volatile int g_wifi_q_head = 0;
+static volatile int g_wifi_q_tail = 0;
+static volatile int g_wifi_q_count = 0;
+static WifiPromiscStats g_wifi_stats = { false, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -100, -120 };
+static WifiHunterState g_wifi_hunter = { false, {0,0,0,0,0,0}, 0, -100, -120, 1, 0 };
+
+static int wifiHexNibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int wifiHexToBytes(const char *hex, uint8_t *out, int maxOut) {
+    int count = 0;
+    int hi = -1;
+    if (!hex) return 0;
+    for (int i = 0; hex[i] != '\0' && count < maxOut; i++) {
+        int n = wifiHexNibble(hex[i]);
+        if (n < 0) continue;
+        if (hi < 0) {
+            hi = n;
+        } else {
+            out[count++] = (uint8_t)((hi << 4) | n);
+            hi = -1;
+        }
+    }
+    return count;
+}
+
+static void wifiFmtMac(const uint8_t *m, char *out) {
+    snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X",
+             m[0], m[1], m[2], m[3], m[4], m[5]);
+}
+
+static void wifiSanitizeSsid(const uint8_t *src, int len, char *dst) {
+    if (len < 0) len = 0;
+    if (len > 32) len = 32;
+    for (int i = 0; i < len; i++) {
+        uint8_t c = src[i];
+        if (c >= 0x20 && c <= 0x7E && c != '"' && c != '\\') {
+            dst[i] = (char)c;
+        } else {
+            dst[i] = '_';
+        }
+    }
+    dst[len] = '\0';
+}
+
+static const char *wifiFrameTypeName(uint8_t ftype, uint8_t fsub, uint8_t isEapol) {
+    if (isEapol) return "eapol";
+    if (ftype == 0) {
+        switch (fsub) {
+            case 0x00: return "assoc_req";
+            case 0x04: return "probe_req";
+            case 0x05: return "probe_resp";
+            case 0x08: return "beacon";
+            case 0x0A: return "disassoc";
+            case 0x0B: return "auth";
+            case 0x0C: return "deauth";
+            default:   return "mgmt";
+        }
+    }
+    if (ftype == 2) return "data";
+    return "ctrl";
+}
+
+static void wifiPromiscCallback(void *buf, wifi_promiscuous_pkt_type_t type) {
+    if (!buf) return;
+    const wifi_promiscuous_pkt_t *pkt = (const wifi_promiscuous_pkt_t *)buf;
+    const uint8_t *payload = pkt->payload;
+    uint16_t len = (uint16_t)pkt->rx_ctrl.sig_len;
+    int8_t rssi = (int8_t)pkt->rx_ctrl.rssi;
+    uint8_t ch = (uint8_t)pkt->rx_ctrl.channel;
+
+    if (len < 4) return;
+
+    uint8_t fc0 = payload[0];
+    uint8_t fc1 = payload[1];
+    uint8_t ftype = (fc0 >> 2) & 0x03;
+    uint8_t fsub  = (fc0 >> 4) & 0x0F;
+
+    uint8_t isEapol = 0;
+    if (ftype == 2 && len >= 32) {
+        int llcOff = 24;
+        if (fsub & 0x08) llcOff += 2;                // QoS Data
+        if ((fc1 & 0x03) == 0x03) llcOff += 6;       // WDS 4-address
+        if (len >= (uint16_t)(llcOff + 8)) {
+            if (payload[llcOff] == 0xAA && payload[llcOff + 1] == 0xAA &&
+                payload[llcOff + 2] == 0x03 && payload[llcOff + 6] == 0x88 &&
+                payload[llcOff + 7] == 0x8E) {
+                isEapol = 1;
+            }
+        }
+    }
+
+    char ssidTmp[33];
+    ssidTmp[0] = '\0';
+    if (ftype == 0) {
+        if ((fsub == 0x08 || fsub == 0x05) && len >= 38) {
+            if (payload[36] == 0x00) {
+                int slen = payload[37];
+                if (38 + slen <= len) wifiSanitizeSsid(payload + 38, slen, ssidTmp);
+            }
+        } else if (fsub == 0x04 && len >= 26) {
+            if (payload[24] == 0x00) {
+                int slen = payload[25];
+                if (26 + slen <= len) wifiSanitizeSsid(payload + 26, slen, ssidTmp);
+            }
+        }
+    }
+
+    bool hasAddrs = (len >= 24);
+    bool targetMatch = false;
+
+    portENTER_CRITICAL(&g_wifi_pmux);
+
+    g_wifi_stats.total++;
+    g_wifi_stats.lastRssi = rssi;
+    if (rssi > g_wifi_stats.maxRssi) g_wifi_stats.maxRssi = rssi;
+    if (ch > 0) g_wifi_stats.ch = ch;
+
+    if (type == WIFI_PKT_MGMT) {
+        g_wifi_stats.mgmt++;
+        if (fsub == 0x08) g_wifi_stats.beacon++;
+        else if (fsub == 0x04) g_wifi_stats.probe++;
+        else if (fsub == 0x0C) g_wifi_stats.deauth++;
+        else if (fsub == 0x0A) g_wifi_stats.disassoc++;
+    } else if (type == WIFI_PKT_DATA) {
+        g_wifi_stats.data++;
+        if (isEapol) g_wifi_stats.eapol++;
+    } else if (type == WIFI_PKT_CTRL) {
+        g_wifi_stats.ctrl++;
+    }
+
+    if (g_wifi_hunter.enabled && hasAddrs) {
+        if (memcmp(payload + 4, g_wifi_hunter.mac, 6) == 0 ||
+            memcmp(payload + 10, g_wifi_hunter.mac, 6) == 0 ||
+            memcmp(payload + 16, g_wifi_hunter.mac, 6) == 0) {
+            targetMatch = true;
+            g_wifi_hunter.pkts++;
+            g_wifi_hunter.rssi = rssi;
+            if (rssi > g_wifi_hunter.maxRssi) g_wifi_hunter.maxRssi = rssi;
+            if (ch > 0) g_wifi_hunter.ch = ch;
+            g_wifi_hunter.lastMs = millis();
+        }
+    }
+
+    bool highPrio = targetMatch || isEapol ||
+                    (ftype == 0 && (fsub == 0x04 || fsub == 0x0C || fsub == 0x0A || fsub == 0x0B));
+    bool lowPrio  = (ftype == 0 && (fsub == 0x08 || fsub == 0x05)) ||
+                    (ftype == 2 && g_wifi_q_count < (WIFI_PROMISC_Q_SIZE / 2));
+
+    if (hasAddrs && (highPrio || (lowPrio && g_wifi_q_count < (WIFI_PROMISC_Q_SIZE - 6)))) {
+        if (g_wifi_q_count < WIFI_PROMISC_Q_SIZE) {
+            WifiPromiscFrame &slot = g_wifi_q[g_wifi_q_head];
+            slot.ftype = ftype;
+            slot.fsub = fsub;
+            slot.ch = ch ? ch : g_wifi_stats.ch;
+            slot.rssi = rssi;
+            slot.fullLen = len;
+            slot.isEapol = isEapol;
+            memcpy(slot.dst, payload + 4, 6);
+            memcpy(slot.src, payload + 10, 6);
+            memcpy(slot.bssid, payload + 16, 6);
+            memcpy(slot.ssid, ssidTmp, sizeof(slot.ssid));
+            slot.rawLen = (len > WIFI_PROMISC_RAW_MAX) ? WIFI_PROMISC_RAW_MAX : len;
+            memcpy(slot.raw, payload, slot.rawLen);
+
+            g_wifi_q_head = (g_wifi_q_head + 1) % WIFI_PROMISC_Q_SIZE;
+            g_wifi_q_count++;
+        } else {
+            g_wifi_stats.dropped++;
+        }
+    }
+
+    portEXIT_CRITICAL(&g_wifi_pmux);
+}
+
+extern "C" {
+
+// wifi.promiscStart(ch = 1, filter = 1) -> boolean
+// filter: 1=MGMT, 2=DATA, 3=MGMT+DATA, 7=ALL
+JSValue native_wifiPromiscStart(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
+    int32_t ch = 1;
+    int32_t fmode = 1;
+    if (argc >= 1) JS_ToInt32(ctx, &ch, argv[0]);
+    if (argc >= 2) JS_ToInt32(ctx, &fmode, argv[1]);
+    if (ch < 1 || ch > 14) ch = 1;
+
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect(false, false);
+    delay(20);
+
+    esp_wifi_set_promiscuous(false);
+
+    portENTER_CRITICAL(&g_wifi_pmux);
+    g_wifi_q_head = 0;
+    g_wifi_q_tail = 0;
+    g_wifi_q_count = 0;
+    memset(&g_wifi_stats, 0, sizeof(g_wifi_stats));
+    g_wifi_stats.active = true;
+    g_wifi_stats.ch = (uint8_t)ch;
+    g_wifi_stats.lastRssi = -100;
+    g_wifi_stats.maxRssi = -120;
+    portEXIT_CRITICAL(&g_wifi_pmux);
+
+    wifi_promiscuous_filter_t filt;
+    if (fmode == 1)      filt.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT;
+    else if (fmode == 2) filt.filter_mask = WIFI_PROMIS_FILTER_MASK_DATA;
+    else if (fmode == 3) filt.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA;
+    else                 filt.filter_mask = WIFI_PROMIS_FILTER_MASK_ALL;
+
+    esp_wifi_set_promiscuous_filter(&filt);
+    esp_wifi_set_promiscuous_rx_cb(&wifiPromiscCallback);
+    if (esp_wifi_set_promiscuous(true) != ESP_OK) {
+        portENTER_CRITICAL(&g_wifi_pmux);
+        g_wifi_stats.active = false;
+        portEXIT_CRITICAL(&g_wifi_pmux);
+        return JS_FALSE;
+    }
+    esp_wifi_set_channel((uint8_t)ch, WIFI_SECOND_CHAN_NONE);
+    return JS_TRUE;
+}
+
+// wifi.promiscStop() -> boolean
+JSValue native_wifiPromiscStop(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
+    esp_wifi_set_promiscuous(false);
+    esp_wifi_set_promiscuous_rx_cb(nullptr);
+    portENTER_CRITICAL(&g_wifi_pmux);
+    g_wifi_stats.active = false;
+    g_wifi_q_head = 0;
+    g_wifi_q_tail = 0;
+    g_wifi_q_count = 0;
+    portEXIT_CRITICAL(&g_wifi_pmux);
+    return JS_TRUE;
+}
+
+// wifi.setChannel(ch) -> boolean
+JSValue native_wifiSetChannel(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
+    if (argc < 1) return JS_FALSE;
+    int32_t ch = 1;
+    JS_ToInt32(ctx, &ch, argv[0]);
+    if (ch < 1 || ch > 14) return JS_FALSE;
+
+    if (esp_wifi_set_channel((uint8_t)ch, WIFI_SECOND_CHAN_NONE) != ESP_OK) {
+        return JS_FALSE;
+    }
+    portENTER_CRITICAL(&g_wifi_pmux);
+    g_wifi_stats.ch = (uint8_t)ch;
+    portEXIT_CRITICAL(&g_wifi_pmux);
+    return JS_TRUE;
+}
+
+// wifi.promiscStats(reset = 0) -> JSON string
+JSValue native_wifiPromiscStats(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
+    int32_t doReset = 0;
+    if (argc >= 1) JS_ToInt32(ctx, &doReset, argv[0]);
+
+    WifiPromiscStats snap;
+    int qCount = 0;
+    portENTER_CRITICAL(&g_wifi_pmux);
+    snap = g_wifi_stats;
+    qCount = g_wifi_q_count;
+    if (doReset) {
+        bool wasActive = g_wifi_stats.active;
+        uint8_t curCh = g_wifi_stats.ch;
+        memset(&g_wifi_stats, 0, sizeof(g_wifi_stats));
+        g_wifi_stats.active = wasActive;
+        g_wifi_stats.ch = curCh;
+        g_wifi_stats.lastRssi = -100;
+        g_wifi_stats.maxRssi = -120;
+    }
+    portEXIT_CRITICAL(&g_wifi_pmux);
+
+    char json[320];
+    snprintf(
+        json, sizeof(json),
+        "{\"on\":%d,\"ch\":%u,\"q\":%d,\"total\":%lu,\"mgmt\":%lu,\"data\":%lu,"
+        "\"ctrl\":%lu,\"beacon\":%lu,\"probe\":%lu,\"deauth\":%lu,\"disassoc\":%lu,"
+        "\"eapol\":%lu,\"dropped\":%lu,\"lastRssi\":%d,\"maxRssi\":%d}",
+        snap.active ? 1 : 0, (unsigned)snap.ch, qCount,
+        (unsigned long)snap.total, (unsigned long)snap.mgmt, (unsigned long)snap.data,
+        (unsigned long)snap.ctrl, (unsigned long)snap.beacon, (unsigned long)snap.probe,
+        (unsigned long)snap.deauth, (unsigned long)snap.disassoc, (unsigned long)snap.eapol,
+        (unsigned long)snap.dropped, (int)snap.lastRssi, (int)snap.maxRssi
+    );
+    return JS_NewString(ctx, json);
+}
+
+// wifi.promiscRead(withHex = 0) -> JSON string ou ""
+JSValue native_wifiPromiscRead(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
+    int32_t withHex = 0;
+    if (argc >= 1) JS_ToInt32(ctx, &withHex, argv[0]);
+
+    WifiPromiscFrame f;
+    bool hasFrame = false;
+
+    portENTER_CRITICAL(&g_wifi_pmux);
+    if (g_wifi_q_count > 0) {
+        f = g_wifi_q[g_wifi_q_tail];
+        g_wifi_q_tail = (g_wifi_q_tail + 1) % WIFI_PROMISC_Q_SIZE;
+        g_wifi_q_count--;
+        hasFrame = true;
+    }
+    portEXIT_CRITICAL(&g_wifi_pmux);
+
+    if (!hasFrame) return JS_NewString(ctx, "");
+
+    char srcStr[18], dstStr[18], bssidStr[18];
+    wifiFmtMac(f.src, srcStr);
+    wifiFmtMac(f.dst, dstStr);
+    wifiFmtMac(f.bssid, bssidStr);
+
+    const char *tname = wifiFrameTypeName(f.ftype, f.fsub, f.isEapol);
+
+    if (withHex) {
+        char hexStr[WIFI_PROMISC_RAW_MAX * 2 + 1];
+        for (int i = 0; i < f.rawLen; i++) {
+            snprintf(hexStr + (i * 2), 3, "%02X", f.raw[i]);
+        }
+        hexStr[f.rawLen * 2] = '\0';
+
+        char json[560];
+        snprintf(
+            json, sizeof(json),
+            "{\"type\":\"%s\",\"sub\":%u,\"ch\":%u,\"rssi\":%d,\"len\":%u,"
+            "\"src\":\"%s\",\"dst\":\"%s\",\"bssid\":\"%s\",\"ssid\":\"%s\",\"hex\":\"%s\"}",
+            tname, (unsigned)f.fsub, (unsigned)f.ch, (int)f.rssi, (unsigned)f.fullLen,
+            srcStr, dstStr, bssidStr, f.ssid, hexStr
+        );
+        return JS_NewString(ctx, json);
+    }
+
+    char json[260];
+    snprintf(
+        json, sizeof(json),
+        "{\"type\":\"%s\",\"sub\":%u,\"ch\":%u,\"rssi\":%d,\"len\":%u,"
+        "\"src\":\"%s\",\"dst\":\"%s\",\"bssid\":\"%s\",\"ssid\":\"%s\"}",
+        tname, (unsigned)f.fsub, (unsigned)f.ch, (int)f.rssi, (unsigned)f.fullLen,
+        srcStr, dstStr, bssidStr, f.ssid
+    );
+    return JS_NewString(ctx, json);
+}
+
+// wifi.setTargetMac(macStr = "") -> boolean
+JSValue native_wifiSetTargetMac(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
+    if (argc < 1) {
+        portENTER_CRITICAL(&g_wifi_pmux);
+        g_wifi_hunter.enabled = false;
+        portEXIT_CRITICAL(&g_wifi_pmux);
+        return JS_TRUE;
+    }
+    JSCStringBuf sbuf;
+    const char *macStr = JS_ToCString(ctx, argv[0], &sbuf);
+    if (!macStr || strlen(macStr) == 0) {
+        portENTER_CRITICAL(&g_wifi_pmux);
+        g_wifi_hunter.enabled = false;
+        portEXIT_CRITICAL(&g_wifi_pmux);
+        return JS_TRUE;
+    }
+
+    uint8_t mac[6];
+    if (wifiHexToBytes(macStr, mac, 6) != 6) return JS_FALSE;
+
+    portENTER_CRITICAL(&g_wifi_pmux);
+    memcpy(g_wifi_hunter.mac, mac, 6);
+    g_wifi_hunter.enabled = true;
+    g_wifi_hunter.pkts = 0;
+    g_wifi_hunter.rssi = -100;
+    g_wifi_hunter.maxRssi = -120;
+    g_wifi_hunter.lastMs = 0;
+    portEXIT_CRITICAL(&g_wifi_pmux);
+    return JS_TRUE;
+}
+
+// wifi.hunterRead() -> JSON string
+JSValue native_wifiHunterRead(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
+    WifiHunterState snap;
+    portENTER_CRITICAL(&g_wifi_pmux);
+    snap = g_wifi_hunter;
+    portEXIT_CRITICAL(&g_wifi_pmux);
+
+    char macStr[18] = "00:00:00:00:00:00";
+    if (snap.enabled) wifiFmtMac(snap.mac, macStr);
+    uint32_t ageMs = (snap.lastMs > 0) ? (millis() - snap.lastMs) : 999999;
+
+    char json[180];
+    snprintf(
+        json, sizeof(json),
+        "{\"on\":%d,\"mac\":\"%s\",\"pkts\":%lu,\"rssi\":%d,\"maxRssi\":%d,\"ch\":%u,\"ageMs\":%lu}",
+        snap.enabled ? 1 : 0, macStr, (unsigned long)snap.pkts,
+        (int)snap.rssi, (int)snap.maxRssi, (unsigned)snap.ch, (unsigned long)ageMs
+    );
+    return JS_NewString(ctx, json);
+}
+
+// wifi.setMac(macStr) -> boolean
+JSValue native_wifiSetMac(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
+    if (argc < 1) return JS_FALSE;
+    JSCStringBuf sbuf;
+    const char *macStr = JS_ToCString(ctx, argv[0], &sbuf);
+    uint8_t mac[6];
+    if (wifiHexToBytes(macStr, mac, 6) != 6) return JS_FALSE;
+
+    mac[0] &= 0xFE; // garante bit unicast exigido pelo ESP-IDF
+    if (WiFi.getMode() == WIFI_MODE_NULL) {
+        WiFi.mode(WIFI_STA);
+        delay(20);
+    }
+    return (esp_wifi_set_mac(WIFI_IF_STA, mac) == ESP_OK) ? JS_TRUE : JS_FALSE;
+}
+
+// wifi.rawTx(hexStr, ch = 0) -> boolean
+JSValue native_wifiRawTx(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
+    if (argc < 1) return JS_FALSE;
+    JSCStringBuf hbuf;
+    const char *hexStr = JS_ToCString(ctx, argv[0], &hbuf);
+
+    uint8_t txBuf[256];
+    int len = wifiHexToBytes(hexStr, txBuf, 256);
+    if (len < 24) return JS_FALSE;
+
+    if (WiFi.getMode() == WIFI_MODE_NULL) {
+        WiFi.mode(WIFI_STA);
+        delay(20);
+    }
+    if (argc >= 2) {
+        int32_t ch = 0;
+        JS_ToInt32(ctx, &ch, argv[1]);
+        if (ch >= 1 && ch <= 14) {
+            esp_wifi_set_channel((uint8_t)ch, WIFI_SECOND_CHAN_NONE);
+        }
+    }
+    return (esp_wifi_80211_tx(WIFI_IF_STA, txBuf, len, false) == ESP_OK) ? JS_TRUE : JS_FALSE;
+}
+
+} // extern "C"
+
 #endif
