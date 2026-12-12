@@ -609,11 +609,6 @@ static const JSPropDef js_ble[] = {
     JS_CFUNC_DEF("scan", 1, native_bleScan),
     JS_CFUNC_DEF("advertise", 1, native_bleAdvertise),
     JS_CFUNC_DEF("stopAdvertise", 0, native_bleStopAdvertise),
-    /* BLE module */
-static const JSPropDef js_ble[] = {
-    JS_CFUNC_DEF("scan", 1, native_bleScan),
-    JS_CFUNC_DEF("advertise", 1, native_bleAdvertise),
-    JS_CFUNC_DEF("stopAdvertise", 0, native_bleStopAdvertise),
     JS_CFUNC_DEF("scanStart",      2, native_bleScanStart),
     JS_CFUNC_DEF("scanStop",       0, native_bleScanStop),
     JS_CFUNC_DEF("scanRead",       1, native_bleScanRead),
