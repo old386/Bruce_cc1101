@@ -643,8 +643,8 @@ extern "C" {
 // wifi.promiscStart(ch = 1, filter = 1) -> boolean
 // filter: 1=MGMT, 2=DATA, 3=MGMT+DATA, 7=ALL
 JSValue native_wifiPromiscStart(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
-    int32_t ch = 1;
-    int32_t fmode = 1;
+    int ch = 1;
+    int fmode = 1;
     if (argc >= 1) JS_ToInt32(ctx, &ch, argv[0]);
     if (argc >= 2) JS_ToInt32(ctx, &fmode, argv[1]);
     if (ch < 1 || ch > 14) ch = 1;
@@ -700,7 +700,7 @@ JSValue native_wifiPromiscStop(JSContext *ctx, JSValue *this_val, int argc, JSVa
 // wifi.setChannel(ch) -> boolean
 JSValue native_wifiSetChannel(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
     if (argc < 1) return JS_FALSE;
-    int32_t ch = 1;
+    int ch = 1;
     JS_ToInt32(ctx, &ch, argv[0]);
     if (ch < 1 || ch > 14) return JS_FALSE;
 
@@ -715,7 +715,7 @@ JSValue native_wifiSetChannel(JSContext *ctx, JSValue *this_val, int argc, JSVal
 
 // wifi.promiscStats(reset = 0) -> JSON string
 JSValue native_wifiPromiscStats(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
-    int32_t doReset = 0;
+    int doReset = 0;
     if (argc >= 1) JS_ToInt32(ctx, &doReset, argv[0]);
 
     WifiPromiscStats snap;
@@ -751,7 +751,7 @@ JSValue native_wifiPromiscStats(JSContext *ctx, JSValue *this_val, int argc, JSV
 
 // wifi.promiscRead(withHex = 0) -> JSON string ou ""
 JSValue native_wifiPromiscRead(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
-    int32_t withHex = 0;
+    int withHex = 0;
     if (argc >= 1) JS_ToInt32(ctx, &withHex, argv[0]);
 
     WifiPromiscFrame f;
@@ -887,7 +887,7 @@ JSValue native_wifiRawTx(JSContext *ctx, JSValue *this_val, int argc, JSValue *a
         delay(20);
     }
     if (argc >= 2) {
-        int32_t ch = 0;
+        int ch = 0;
         JS_ToInt32(ctx, &ch, argv[1]);
         if (ch >= 1 && ch <= 14) {
             esp_wifi_set_channel((uint8_t)ch, WIFI_SECOND_CHAN_NONE);
