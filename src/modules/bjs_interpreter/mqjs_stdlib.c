@@ -621,9 +621,6 @@ static const JSPropDef js_ble[] = {
     JS_CFUNC_DEF("gattDiscover",   1, native_bleGattDiscover),
     JS_CFUNC_DEF("gattRead",       2, native_bleGattRead),
     JS_CFUNC_DEF("gattWrite",      4, native_bleGattWrite),
-    JS_PROP_END,
-};
-
 JS_PROP_END,
 };
 
