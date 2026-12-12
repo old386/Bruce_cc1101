@@ -609,7 +609,27 @@ static const JSPropDef js_ble[] = {
     JS_CFUNC_DEF("scan", 1, native_bleScan),
     JS_CFUNC_DEF("advertise", 1, native_bleAdvertise),
     JS_CFUNC_DEF("stopAdvertise", 0, native_bleStopAdvertise),
+    /* BLE module */
+static const JSPropDef js_ble[] = {
+    JS_CFUNC_DEF("scan", 1, native_bleScan),
+    JS_CFUNC_DEF("advertise", 1, native_bleAdvertise),
+    JS_CFUNC_DEF("stopAdvertise", 0, native_bleStopAdvertise),
+    JS_CFUNC_DEF("scanStart",      2, native_bleScanStart),
+    JS_CFUNC_DEF("scanStop",       0, native_bleScanStop),
+    JS_CFUNC_DEF("scanRead",       1, native_bleScanRead),
+    JS_CFUNC_DEF("scanStats",      1, native_bleScanStats),
+    JS_CFUNC_DEF("setTargetMac",   1, native_bleSetTargetMac),
+    JS_CFUNC_DEF("hunterRead",     0, native_bleHunterRead),
+    JS_CFUNC_DEF("advertiseRaw",   3, native_bleAdvertiseRaw),
+    JS_CFUNC_DEF("gattConnect",    3, native_bleGattConnect),
+    JS_CFUNC_DEF("gattDisconnect", 0, native_bleGattDisconnect),
+    JS_CFUNC_DEF("gattDiscover",   1, native_bleGattDiscover),
+    JS_CFUNC_DEF("gattRead",       2, native_bleGattRead),
+    JS_CFUNC_DEF("gattWrite",      4, native_bleGattWrite),
     JS_PROP_END,
+};
+
+JS_PROP_END,
 };
 
 const JSClassDef js_ble_obj = JS_OBJECT_DEF("BLE", js_ble);
