@@ -699,5 +699,541 @@ JSValue native_bleGattWrite(JSContext *ctx, JSValue *this_val, int argc, JSValue
 
 } // extern "C"
 // ==================== FIM FORK BLE AVANCADO ====================
+// ============================================================================
+// SUPER FORK BLE v2: GATT Notify/Indicate + BLE HID (Kbd/Media) + GATT Server
+// Compativel com NimBLE-Arduino 2.5.x e Micro QuickJS (mquickjs)
+// ============================================================================
+#include <NimBLEHIDDevice.h>
+
+static portMUX_TYPE s_blev2Mux = portMUX_INITIALIZER_UNLOCKED;
+
+static int blev2_hexDecode(const char *hex, uint8_t *out, int maxLen) {
+    if (!hex || !out || maxLen <= 0) return 0;
+    int len = 0;
+    int hi = -1;
+    for (const char *p = hex; *p && len < maxLen; ++p) {
+        char c = *p;
+        int v = -1;
+        if (c >= '0' && c <= '9') v = c - '0';
+        else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+        else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+        if (v < 0) continue;
+        if (hi < 0) hi = v;
+        else {
+            out[len++] = (uint8_t)((hi << 4) | v);
+            hi = -1;
+        }
+    }
+    return len;
+}
+
+static void blev2_bytesToHex(const uint8_t *in, size_t len, char *out, size_t outCap) {
+    static const char kHex[] = "0123456789ABCDEF";
+    size_t pos = 0;
+    for (size_t i = 0; i < len && (pos + 2) < outCap; ++i) {
+        out[pos++] = kHex[(in[i] >> 4) & 0x0F];
+        out[pos++] = kHex[in[i] & 0x0F];
+    }
+    if (outCap > 0) out[pos] = '\0';
+}
+
+static void blev2_bytesToJsonSafe(const uint8_t *in, size_t len, char *out, size_t outCap) {
+    size_t pos = 0;
+    for (size_t i = 0; i < len && (pos + 2) < outCap; ++i) {
+        uint8_t b = in[i];
+        if (b == '"' || b == '\\') {
+            out[pos++] = '\\';
+            out[pos++] = (char)b;
+        } else if (b >= 32 && b <= 126) {
+            out[pos++] = (char)b;
+        } else {
+            out[pos++] = '.';
+        }
+    }
+    if (outCap > 0) out[pos] = '\0';
+}
+
+// --- Bloco 1: Fila circular de GATT Notify/Indicate (Client RX) ---
+#define BLEV2_NTF_SLOTS 24
+#define BLEV2_NTF_MAX   128
+
+struct BleV2NotifyItem {
+    char uuid[40];
+    uint8_t data[BLEV2_NTF_MAX];
+    uint16_t len;
+    uint32_t ms;
+    uint8_t isNotify;
+};
+
+static BleV2NotifyItem s_blev2NtfQ[BLEV2_NTF_SLOTS];
+static volatile int s_blev2NtfHead = 0;
+static volatile int s_blev2NtfTail = 0;
+static volatile int s_blev2NtfCount = 0;
+
+static void blev2_ntfClear() {
+    portENTER_CRITICAL(&s_blev2Mux);
+    s_blev2NtfHead = 0;
+    s_blev2NtfTail = 0;
+    s_blev2NtfCount = 0;
+    portEXIT_CRITICAL(&s_blev2Mux);
+}
+
+static void blev2_ntfPush(const char *uuid, const uint8_t *pData, size_t len, bool isNotify) {
+    if (!pData) return;
+    if (len > BLEV2_NTF_MAX) len = BLEV2_NTF_MAX;
+    portENTER_CRITICAL(&s_blev2Mux);
+    if (s_blev2NtfCount >= BLEV2_NTF_SLOTS) {
+        s_blev2NtfHead = (s_blev2NtfHead + 1) % BLEV2_NTF_SLOTS;
+        s_blev2NtfCount--;
+    }
+    BleV2NotifyItem &it = s_blev2NtfQ[s_blev2NtfTail];
+    strncpy(it.uuid, uuid ? uuid : "", sizeof(it.uuid) - 1);
+    it.uuid[sizeof(it.uuid) - 1] = '\0';
+    memcpy(it.data, pData, len);
+    it.len = (uint16_t)len;
+    it.ms = millis();
+    it.isNotify = isNotify ? 1 : 0;
+    s_blev2NtfTail = (s_blev2NtfTail + 1) % BLEV2_NTF_SLOTS;
+    s_blev2NtfCount++;
+    portEXIT_CRITICAL(&s_blev2Mux);
+}
+
+static NimBLEClient *blev2_getActiveClient() {
+    if (!NimBLEDevice::isInitialized()) return nullptr;
+    std::vector<NimBLEClient *> clients = NimBLEDevice::getConnectedClients();
+    for (size_t i = 0; i < clients.size(); ++i) {
+        if (clients[i] && clients[i]->isConnected()) return clients[i];
+    }
+    return nullptr;
+}
+
+JSValue native_bleGattSubscribe(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
+    if (argc < 2) return JS_NewBool(false);
+    JSCStringBuf bSvc, bChr;
+    const char *svcStr = JS_ToCString(ctx, argv[0], &bSvc);
+    const char *chrStr = JS_ToCString(ctx, argv[1], &bChr);
+    int isInd = 0;
+    if (argc > 2 && argv[2] != JS_UNDEFINED) JS_ToInt32(ctx, &isInd, argv[2]);
+    if (!svcStr || !chrStr || !svcStr[0] || !chrStr[0]) return JS_NewBool(false);
+
+    NimBLEClient *cli = blev2_getActiveClient();
+    if (!cli) return JS_NewBool(false);
+
+    NimBLERemoteService *svc = cli->getService(NimBLEUUID(std::string(svcStr)));
+    if (!svc) return JS_NewBool(false);
+
+    NimBLERemoteCharacteristic *chr = svc->getCharacteristic(NimBLEUUID(std::string(chrStr)));
+    if (!chr) return JS_NewBool(false);
+
+    bool useNotify = (isInd == 0);
+    if (useNotify && !chr->canNotify() && chr->canIndicate()) useNotify = false;
+    if (!useNotify && !chr->canIndicate() && chr->canNotify()) useNotify = true;
+
+    bool ok = chr->subscribe(
+        useNotify,
+        [](NimBLERemoteCharacteristic *pChr, uint8_t *pData, size_t length, bool isNotify) {
+            std::string u = pChr ? pChr->getUUID().toString() : "";
+            blev2_ntfPush(u.c_str(), pData, length, isNotify);
+        },
+        false
+    );
+    return JS_NewBool(ok);
+}
+
+JSValue native_bleGattUnsubscribe(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
+    if (argc < 2 || argv[0] == JS_UNDEFINED || argv[1] == JS_UNDEFINED) {
+        blev2_ntfClear();
+        return JS_NewBool(true);
+    }
+    JSCStringBuf bSvc, bChr;
+    const char *svcStr = JS_ToCString(ctx, argv[0], &bSvc);
+    const char *chrStr = JS_ToCString(ctx, argv[1], &bChr);
+    if (!svcStr || !svcStr[0]) {
+        blev2_ntfClear();
+        return JS_NewBool(true);
+    }
+
+    NimBLEClient *cli = blev2_getActiveClient();
+    if (!cli) {
+        blev2_ntfClear();
+        return JS_NewBool(false);
+    }
+    NimBLERemoteService *svc = cli->getService(NimBLEUUID(std::string(svcStr)));
+    if (!svc) return JS_NewBool(false);
+    NimBLERemoteCharacteristic *chr = svc->getCharacteristic(NimBLEUUID(std::string(chrStr)));
+    if (!chr) return JS_NewBool(false);
+
+    bool ok = chr->unsubscribe(false);
+    return JS_NewBool(ok);
+}
+
+JSValue native_bleGattNotifyRead(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
+    BleV2NotifyItem it;
+    int remain = 0;
+    bool has = false;
+    portENTER_CRITICAL(&s_blev2Mux);
+    if (s_blev2NtfCount > 0) {
+        it = s_blev2NtfQ[s_blev2NtfHead];
+        s_blev2NtfHead = (s_blev2NtfHead + 1) % BLEV2_NTF_SLOTS;
+        s_blev2NtfCount--;
+        remain = s_blev2NtfCount;
+        has = true;
+    }
+    portEXIT_CRITICAL(&s_blev2Mux);
+
+    if (!has) return JS_NewString(ctx, "");
+
+    char hexBuf[BLEV2_NTF_MAX * 2 + 2];
+    char strBuf[BLEV2_NTF_MAX * 2 + 2];
+    blev2_bytesToHex(it.data, it.len, hexBuf, sizeof(hexBuf));
+    blev2_bytesToJsonSafe(it.data, it.len, strBuf, sizeof(strBuf));
+
+    char json[700];
+    snprintf(json, sizeof(json),
+             "{\"u\":\"%s\",\"n\":%u,\"len\":%u,\"ms\":%lu,\"hex\":\"%s\",\"str\":\"%s\",\"q\":%d}",
+             it.uuid, (unsigned)it.isNotify, (unsigned)it.len, (unsigned long)it.ms, hexBuf, strBuf, remain);
+    return JS_NewString(ctx, json);
+}
+
+// --- Blocos 2 e 3: Estado compartilhado de Server / HID / Write RX ---
+static NimBLEServer *s_blev2Srv = nullptr;
+static NimBLEHIDDevice *s_blev2Hid = nullptr;
+static NimBLECharacteristic *s_blev2HidKbd = nullptr;
+static NimBLECharacteristic *s_blev2HidMedia = nullptr;
+static NimBLECharacteristic *s_blev2SrvChr = nullptr;
+static volatile bool s_blev2HidActive = false;
+static volatile bool s_blev2SrvActive = false;
+static volatile bool s_blev2KeepAdv = false;
+static volatile uint16_t s_blev2PeerHandle = BLE_HS_CONN_HANDLE_NONE;
+
+#define BLEV2_SRV_SLOTS 16
+#define BLEV2_SRV_MAX   128
+
+struct BleV2WriteEvt {
+    char uuid[40];
+    uint8_t data[BLEV2_SRV_MAX];
+    uint16_t len;
+    uint32_t ms;
+};
+
+static BleV2WriteEvt s_blev2WrQ[BLEV2_SRV_SLOTS];
+static volatile int s_blev2WrHead = 0;
+static volatile int s_blev2WrTail = 0;
+static volatile int s_blev2WrCount = 0;
+
+static void blev2_wrClear() {
+    portENTER_CRITICAL(&s_blev2Mux);
+    s_blev2WrHead = 0;
+    s_blev2WrTail = 0;
+    s_blev2WrCount = 0;
+    portEXIT_CRITICAL(&s_blev2Mux);
+}
+
+static void blev2_wrPush(const char *uuid, const uint8_t *pData, size_t len) {
+    if (!pData) return;
+    if (len > BLEV2_SRV_MAX) len = BLEV2_SRV_MAX;
+    portENTER_CRITICAL(&s_blev2Mux);
+    if (s_blev2WrCount >= BLEV2_SRV_SLOTS) {
+        s_blev2WrHead = (s_blev2WrHead + 1) % BLEV2_SRV_SLOTS;
+        s_blev2WrCount--;
+    }
+    BleV2WriteEvt &ev = s_blev2WrQ[s_blev2WrTail];
+    strncpy(ev.uuid, uuid ? uuid : "", sizeof(ev.uuid) - 1);
+    ev.uuid[sizeof(ev.uuid) - 1] = '\0';
+    memcpy(ev.data, pData, len);
+    ev.len = (uint16_t)len;
+    ev.ms = millis();
+    s_blev2WrTail = (s_blev2WrTail + 1) % BLEV2_SRV_SLOTS;
+    s_blev2WrCount++;
+    portEXIT_CRITICAL(&s_blev2Mux);
+}
+
+class BleV2ServerCallbacks : public NimBLEServerCallbacks {
+    void onConnect(NimBLEServer *pServer, NimBLEConnInfo &connInfo) override {
+        s_blev2PeerHandle = connInfo.getConnHandle();
+    }
+    void onDisconnect(NimBLEServer *pServer, NimBLEConnInfo &connInfo, int reason) override {
+        if (s_blev2PeerHandle == connInfo.getConnHandle()) {
+            s_blev2PeerHandle = BLE_HS_CONN_HANDLE_NONE;
+        }
+        if (s_blev2KeepAdv && NimBLEDevice::isInitialized()) {
+            NimBLEDevice::startAdvertising();
+        }
+    }
+};
+
+class BleV2CharCallbacks : public NimBLECharacteristicCallbacks {
+    void onWrite(NimBLECharacteristic *pChr, NimBLEConnInfo &connInfo) override {
+        if (!pChr) return;
+        NimBLEAttValue val = pChr->getValue();
+        std::string u = pChr->getUUID().toString();
+        blev2_wrPush(u.c_str(), val.data(), val.size());
+    }
+};
+
+static BleV2ServerCallbacks s_blev2SrvCb;
+static BleV2CharCallbacks s_blev2ChrCb;
+
+static void blev2_resetStack(const char *devName) {
+    s_blev2KeepAdv = false;
+    s_blev2HidActive = false;
+    s_blev2SrvActive = false;
+    s_blev2PeerHandle = BLE_HS_CONN_HANDLE_NONE;
+    s_blev2HidKbd = nullptr;
+    s_blev2HidMedia = nullptr;
+    s_blev2SrvChr = nullptr;
+    s_blev2Srv = nullptr;
+    if (s_blev2Hid) {
+        delete s_blev2Hid;
+        s_blev2Hid = nullptr;
+    }
+    if (NimBLEDevice::isInitialized()) {
+        NimBLEDevice::deinit(true);
+        delay(50);
+    }
+    NimBLEDevice::init(devName && devName[0] ? std::string(devName) : std::string("Bruce-BLE"));
+}
+
+// Report Map composto: ID 1 = Teclado 8B + ID 2 = Consumer Media 16-bit
+static const uint8_t kBleV2HidMap[] = {
+    // Report ID 1: Standard Boot Keyboard
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01,
+    0x85, 0x01,
+    0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7,
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+    0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
+    0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65,
+    0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00,
+    0xC0,
+    // Report ID 2: Consumer Control (Media / Vol / Camera Shutter)
+    0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01,
+    0x85, 0x02,
+    0x15, 0x00, 0x26, 0xFF, 0x03,
+    0x19, 0x00, 0x2A, 0xFF, 0x03,
+    0x75, 0x10, 0x95, 0x01, 0x81, 0x00,
+    0xC0
+};
+
+JSValue native_bleHidStart(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
+    JSCStringBuf bName;
+    const char *name = "Bruce-HID";
+    if (argc > 0 && argv[0] != JS_UNDEFINED) {
+        const char *s = JS_ToCString(ctx, argv[0], &bName);
+        if (s && s[0]) name = s;
+    }
+
+    blev2_resetStack(name);
+    NimBLEDevice::setSecurityAuth(true, false, true);
+
+    s_blev2Srv = NimBLEDevice::createServer();
+    if (!s_blev2Srv) return JS_NewBool(false);
+    s_blev2Srv->setCallbacks(&s_blev2SrvCb);
+
+    s_blev2Hid = new NimBLEHIDDevice(s_blev2Srv);
+    s_blev2HidKbd = s_blev2Hid->getInputReport(1);
+    s_blev2HidMedia = s_blev2Hid->getInputReport(2);
+
+    s_blev2Hid->setManufacturer("LilyGO-Bruce");
+    s_blev2Hid->setPnp(0x02, 0xE502, 0xA111, 0x0210);
+    s_blev2Hid->setHidInfo(0x00, 0x01);
+    s_blev2Hid->setReportMap((uint8_t *)kBleV2HidMap, sizeof(kBleV2HidMap));
+    s_blev2Hid->setBatteryLevel(100);
+
+    s_blev2Srv->start();
+
+    NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
+    adv->reset();
+    adv->setAppearance(0x03C1); // Keyboard
+    adv->addServiceUUID(s_blev2Hid->getHidService()->getUUID());
+    adv->setName(std::string(name));
+    adv->enableScanResponse(true);
+
+    s_blev2KeepAdv = true;
+    bool ok = adv->start();
+    s_blev2HidActive = ok;
+    return JS_NewBool(ok);
+}
+
+JSValue native_bleHidStop(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
+    s_blev2KeepAdv = false;
+    s_blev2HidActive = false;
+    if (NimBLEDevice::isInitialized()) {
+        NimBLEDevice::getAdvertising()->stop();
+        if (s_blev2Srv && s_blev2PeerHandle != BLE_HS_CONN_HANDLE_NONE) {
+            s_blev2Srv->disconnect(s_blev2PeerHandle);
+        }
+    }
+    return JS_NewBool(true);
+}
+
+JSValue native_bleHidKey(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
+    if (!s_blev2HidActive || !s_blev2HidKbd || !s_blev2Srv || s_blev2Srv->getConnectedCount() == 0) {
+        return JS_NewBool(false);
+    }
+    int key = 0, mod = 0, holdMs = 25;
+    if (argc > 0 && argv[0] != JS_UNDEFINED) JS_ToInt32(ctx, &key, argv[0]);
+    if (argc > 1 && argv[1] != JS_UNDEFINED) JS_ToInt32(ctx, &mod, argv[1]);
+    if (argc > 2 && argv[2] != JS_UNDEFINED) JS_ToInt32(ctx, &holdMs, argv[2]);
+    if (holdMs < 5) holdMs = 5;
+    if (holdMs > 1000) holdMs = 1000;
+
+    uint8_t rep[8] = { (uint8_t)(mod & 0xFF), 0x00, (uint8_t)(key & 0xFF), 0, 0, 0, 0, 0 };
+    s_blev2HidKbd->setValue(rep, sizeof(rep));
+    bool ok = s_blev2HidKbd->notify();
+    delay(holdMs);
+    uint8_t rel[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    s_blev2HidKbd->setValue(rel, sizeof(rel));
+    s_blev2HidKbd->notify();
+    return JS_NewBool(ok);
+}
+
+JSValue native_bleHidMedia(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
+    if (!s_blev2HidActive || !s_blev2HidMedia || !s_blev2Srv || s_blev2Srv->getConnectedCount() == 0) {
+        return JS_NewBool(false);
+    }
+    int usage = 0x00E9; // Vol Up / Camera Shutter padrao
+    if (argc > 0 && argv[0] != JS_UNDEFINED) JS_ToInt32(ctx, &usage, argv[0]);
+
+    uint8_t rep[2] = { (uint8_t)(usage & 0xFF), (uint8_t)((usage >> 8) & 0xFF) };
+    s_blev2HidMedia->setValue(rep, sizeof(rep));
+    bool ok = s_blev2HidMedia->notify();
+    delay(35);
+    uint8_t rel[2] = { 0, 0 };
+    s_blev2HidMedia->setValue(rel, sizeof(rel));
+    s_blev2HidMedia->notify();
+    return JS_NewBool(ok);
+}
+
+JSValue native_bleHidStatus(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
+    int peers = (s_blev2Srv && NimBLEDevice::isInitialized()) ? (int)s_blev2Srv->getConnectedCount() : 0;
+    char json[96];
+    snprintf(json, sizeof(json), "{\"on\":%d,\"conn\":%d,\"peers\":%d}",
+             s_blev2HidActive ? 1 : 0, peers > 0 ? 1 : 0, peers);
+    return JS_NewString(ctx, json);
+}
+
+// --- Bloco 3: Servidor GATT Customizado (Periferico / Emulador / Honeypot) ---
+JSValue native_bleSrvStart(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
+    JSCStringBuf bName, bSvc, bChr, bProps;
+    const char *name = "Bruce-GATT";
+    const char *svcStr = "FFF0";
+    const char *chrStr = "FFF1";
+    const char *propsStr = "RWN";
+
+    if (argc > 0 && argv[0] != JS_UNDEFINED) {
+        const char *s = JS_ToCString(ctx, argv[0], &bName);
+        if (s && s[0]) name = s;
+    }
+    if (argc > 1 && argv[1] != JS_UNDEFINED) {
+        const char *s = JS_ToCString(ctx, argv[1], &bSvc);
+        if (s && s[0]) svcStr = s;
+    }
+    if (argc > 2 && argv[2] != JS_UNDEFINED) {
+        const char *s = JS_ToCString(ctx, argv[2], &bChr);
+        if (s && s[0]) chrStr = s;
+    }
+    if (argc > 3 && argv[3] != JS_UNDEFINED) {
+        const char *s = JS_ToCString(ctx, argv[3], &bProps);
+        if (s && s[0]) propsStr = s;
+    }
+
+    uint32_t props = 0;
+    for (const char *p = propsStr; *p; ++p) {
+        if (*p == 'R' || *p == 'r') props |= NIMBLE_PROPERTY::READ;
+        else if (*p == 'W') props |= NIMBLE_PROPERTY::WRITE;
+        else if (*p == 'w') props |= NIMBLE_PROPERTY::WRITE_NR;
+        else if (*p == 'N' || *p == 'n') props |= NIMBLE_PROPERTY::NOTIFY;
+        else if (*p == 'I' || *p == 'i') props |= NIMBLE_PROPERTY::INDICATE;
+    }
+    if (props == 0) props = NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::NOTIFY;
+
+    blev2_wrClear();
+    blev2_resetStack(name);
+
+    s_blev2Srv = NimBLEDevice::createServer();
+    if (!s_blev2Srv) return JS_NewBool(false);
+    s_blev2Srv->setCallbacks(&s_blev2SrvCb);
+
+    NimBLEService *svc = s_blev2Srv->createService(NimBLEUUID(std::string(svcStr)));
+    if (!svc) return JS_NewBool(false);
+
+    s_blev2SrvChr = svc->createCharacteristic(NimBLEUUID(std::string(chrStr)), props);
+    if (!s_blev2SrvChr) return JS_NewBool(false);
+    s_blev2SrvChr->setCallbacks(&s_blev2ChrCb);
+    s_blev2SrvChr->setValue("Bruce");
+
+    svc->start();
+    s_blev2Srv->start();
+
+    NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
+    adv->reset();
+    adv->addServiceUUID(svc->getUUID());
+    adv->setName(std::string(name));
+    adv->enableScanResponse(true);
+
+    s_blev2KeepAdv = true;
+    bool ok = adv->start();
+    s_blev2SrvActive = ok;
+    return JS_NewBool(ok);
+}
+
+JSValue native_bleSrvSet(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
+    if (!s_blev2SrvActive || !s_blev2SrvChr || argc < 1) return JS_NewBool(false);
+    JSCStringBuf bHex;
+    const char *hexStr = JS_ToCString(ctx, argv[0], &bHex);
+    int doNotify = 1;
+    if (argc > 1 && argv[1] != JS_UNDEFINED) JS_ToInt32(ctx, &doNotify, argv[1]);
+
+    uint8_t buf[BLEV2_SRV_MAX];
+    int n = blev2_hexDecode(hexStr, buf, sizeof(buf));
+    if (n <= 0) return JS_NewBool(false);
+
+    s_blev2SrvChr->setValue(buf, (size_t)n);
+    bool ok = true;
+    if (doNotify && s_blev2Srv && s_blev2Srv->getConnectedCount() > 0) {
+        ok = s_blev2SrvChr->notify();
+    }
+    return JS_NewBool(ok);
+}
+
+JSValue native_bleSrvReadEvent(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
+    BleV2WriteEvt ev;
+    bool has = false;
+    portENTER_CRITICAL(&s_blev2Mux);
+    if (s_blev2WrCount > 0) {
+        ev = s_blev2WrQ[s_blev2WrHead];
+        s_blev2WrHead = (s_blev2WrHead + 1) % BLEV2_SRV_SLOTS;
+        s_blev2WrCount--;
+        has = true;
+    }
+    portEXIT_CRITICAL(&s_blev2Mux);
+
+    if (!has) return JS_NewString(ctx, "");
+
+    int peers = (s_blev2Srv && NimBLEDevice::isInitialized()) ? (int)s_blev2Srv->getConnectedCount() : 0;
+    char hexBuf[BLEV2_SRV_MAX * 2 + 2];
+    char strBuf[BLEV2_SRV_MAX * 2 + 2];
+    blev2_bytesToHex(ev.data, ev.len, hexBuf, sizeof(hexBuf));
+    blev2_bytesToJsonSafe(ev.data, ev.len, strBuf, sizeof(strBuf));
+
+    char json[700];
+    snprintf(json, sizeof(json),
+             "{\"u\":\"%s\",\"len\":%u,\"ms\":%lu,\"hex\":\"%s\",\"str\":\"%s\",\"peers\":%d}",
+             ev.uuid, (unsigned)ev.len, (unsigned long)ev.ms, hexBuf, strBuf, peers);
+    return JS_NewString(ctx, json);
+}
+
+JSValue native_bleSrvStop(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
+    s_blev2KeepAdv = false;
+    s_blev2SrvActive = false;
+    if (NimBLEDevice::isInitialized()) {
+        NimBLEDevice::getAdvertising()->stop();
+        if (s_blev2Srv && s_blev2PeerHandle != BLE_HS_CONN_HANDLE_NONE) {
+            s_blev2Srv->disconnect(s_blev2PeerHandle);
+        }
+    }
+    return JS_NewBool(true);
+}
+
 
 #endif
