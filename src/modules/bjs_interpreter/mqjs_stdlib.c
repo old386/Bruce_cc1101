@@ -621,6 +621,19 @@ static const JSPropDef js_ble[] = {
     JS_CFUNC_DEF("gattDiscover",   1, native_bleGattDiscover),
     JS_CFUNC_DEF("gattRead",       2, native_bleGattRead),
     JS_CFUNC_DEF("gattWrite",      4, native_bleGattWrite),
+    JS_CFUNC_DEF("gattSubscribe",   3, native_bleGattSubscribe),
+    JS_CFUNC_DEF("gattUnsubscribe", 2, native_bleGattUnsubscribe),
+    JS_CFUNC_DEF("gattNotifyRead",  0, native_bleGattNotifyRead),
+    JS_CFUNC_DEF("hidStart",        1, native_bleHidStart),
+    JS_CFUNC_DEF("hidStop",         0, native_bleHidStop),
+    JS_CFUNC_DEF("hidKey",          3, native_bleHidKey),
+    JS_CFUNC_DEF("hidMedia",        1, native_bleHidMedia),
+    JS_CFUNC_DEF("hidStatus",       0, native_bleHidStatus),
+    JS_CFUNC_DEF("srvStart",        4, native_bleSrvStart),
+    JS_CFUNC_DEF("srvSet",          2, native_bleSrvSet),
+    JS_CFUNC_DEF("srvReadEvent",    0, native_bleSrvReadEvent),
+    JS_CFUNC_DEF("srvStop",         0, native_bleSrvStop),
+
 JS_PROP_END,
 };
 
