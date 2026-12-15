@@ -120,15 +120,15 @@ static bool irParseRawInput(JSContext *ctx, JSValue val, std::vector<uint16_t> &
 
     JSValue lenVal = JS_GetPropertyStr(ctx, val, "length");
     if (!JS_IsNumber(ctx, lenVal)) return false;
-    int32_t len = 0;
+    int len = 0;
     JS_ToInt32(ctx, &len, lenVal);
     if (len <= 0) return false;
-    if ((size_t)len > kMaxPulses) len = (int32_t)kMaxPulses;
+    if ((size_t)len > kMaxPulses) len = (int)kMaxPulses;
 
     out.reserve((size_t)len);
-    for (int32_t i = 0; i < len; i++) {
+    for (int i = 0; i < len; i++) {
         JSValue item = JS_GetPropertyUint32(ctx, val, (uint32_t)i);
-        int32_t v = 0;
+        int v = 0;
         if (JS_IsNumber(ctx, item)) {
             JS_ToInt32(ctx, &v, item);
             if (v < 0) v = -v;
@@ -169,15 +169,15 @@ static bool irParseProntoInput(JSContext *ctx, JSValue val, std::vector<uint16_t
 
     JSValue lenVal = JS_GetPropertyStr(ctx, val, "length");
     if (!JS_IsNumber(ctx, lenVal)) return false;
-    int32_t len = 0;
+    int len = 0;
     JS_ToInt32(ctx, &len, lenVal);
     if (len < 6) return false;
-    if ((size_t)len > kMaxWords) len = (int32_t)kMaxWords;
+    if ((size_t)len > kMaxWords) len = (int)kMaxWords;
 
     out.reserve((size_t)len);
-    for (int32_t i = 0; i < len; i++) {
+    for (int i = 0; i < len; i++) {
         JSValue item = JS_GetPropertyUint32(ctx, val, (uint32_t)i);
-        int32_t v = 0;
+        int v = 0;
         if (JS_IsNumber(ctx, item)) {
             JS_ToInt32(ctx, &v, item);
             if (v < 0) v = 0;
@@ -259,7 +259,7 @@ JSValue native_irTransmitRaw(JSContext *ctx, JSValue *this_val, int argc, JSValu
     if (freqHz < 20000U) freqHz = 20000U;
     if (freqHz > 60000U) freqHz = 60000U;
 
-    int32_t repeat = 0;
+    int repeat = 0;
     if (argc > 2 && JS_IsNumber(ctx, argv[2])) {
         JS_ToInt32(ctx, &repeat, argv[2]);
         if (repeat < 0) repeat = 0;
@@ -273,7 +273,7 @@ JSValue native_irTransmitRaw(JSContext *ctx, JSValue *this_val, int argc, JSValu
 #if SEND_RAW
     IRsend irsend((uint16_t)txPin);
     irsend.begin();
-    for (int32_t r = 0; r <= repeat; r++) {
+    for (int r = 0; r <= repeat; r++) {
         irsend.sendRaw(rawBuf.data(), (uint16_t)rawBuf.size(), (uint16_t)freqHz);
         if (r < repeat) delay(40);
     }
@@ -292,7 +292,7 @@ JSValue native_irSendPronto(JSContext *ctx, JSValue *this_val, int argc, JSValue
     std::vector<uint16_t> words;
     if (!irParseProntoInput(ctx, argv[0], words)) return JS_FALSE;
 
-    int32_t repeat = 0;
+    int repeat = 0;
     if (argc > 1 && JS_IsNumber(ctx, argv[1])) {
         JS_ToInt32(ctx, &repeat, argv[1]);
         if (repeat < 0) repeat = 0;
@@ -346,17 +346,17 @@ JSValue native_irSendPronto(JSContext *ctx, JSValue *this_val, int argc, JSValue
     if (!seqOnce.empty()) {
         irsend.sendRaw(seqOnce.data(), (uint16_t)seqOnce.size(), (uint16_t)freqHz);
         if (!seqRep.empty()) {
-            for (int32_t r = 0; r < repeat; r++) {
+            for (int r = 0; r < repeat; r++) {
                 irsend.sendRaw(seqRep.data(), (uint16_t)seqRep.size(), (uint16_t)freqHz);
             }
         } else {
-            for (int32_t r = 0; r < repeat; r++) {
+            for (int r = 0; r < repeat; r++) {
                 delay(40);
                 irsend.sendRaw(seqOnce.data(), (uint16_t)seqOnce.size(), (uint16_t)freqHz);
             }
         }
     } else if (!seqRep.empty()) {
-        for (int32_t r = 0; r <= repeat; r++) {
+        for (int r = 0; r <= repeat; r++) {
             irsend.sendRaw(seqRep.data(), (uint16_t)seqRep.size(), (uint16_t)freqHz);
         }
     } else {
@@ -379,20 +379,20 @@ JSValue native_irRxStart(JSContext *ctx, JSValue *this_val, int argc, JSValue *a
         if (JS_IsBool(argv[0])) {
             includeRaw = JS_ToBool(ctx, argv[0]);
         } else if (JS_IsNumber(ctx, argv[0])) {
-            int32_t v = 1;
+            int v = 1;
             JS_ToInt32(ctx, &v, argv[0]);
             includeRaw = (v != 0);
         }
     }
 
-    int32_t bufSize = 1024;
+    int bufSize = 1024;
     if (argc > 1 && JS_IsNumber(ctx, argv[1])) {
         JS_ToInt32(ctx, &bufSize, argv[1]);
         if (bufSize < 256) bufSize = 256;
         if (bufSize > 2048) bufSize = 2048;
     }
 
-    int32_t timeoutMs = 50;
+    int timeoutMs = 50;
     if (argc > 2 && JS_IsNumber(ctx, argv[2])) {
         JS_ToInt32(ctx, &timeoutMs, argv[2]);
         if (timeoutMs < 15) timeoutMs = 15;
@@ -489,7 +489,7 @@ JSValue native_irSendAc(JSContext *ctx, JSValue *this_val, int argc, JSValue *ar
     if (JS_IsBool(argv[1])) {
         power = JS_ToBool(ctx, argv[1]);
     } else if (JS_IsNumber(ctx, argv[1])) {
-        int32_t p = 1;
+        int p = 1;
         JS_ToInt32(ctx, &p, argv[1]);
         power = (p != 0);
     }
@@ -519,7 +519,7 @@ JSValue native_irSendAc(JSContext *ctx, JSValue *this_val, int argc, JSValue *ar
         if (sStr) swingV = IRac::strToSwingV(sStr, stdAc::swingv_t::kOff);
     }
 
-    int32_t model = -1;
+    int model = -1;
     if (argc > 6 && JS_IsNumber(ctx, argv[6])) {
         JS_ToInt32(ctx, &model, argv[6]);
     }
