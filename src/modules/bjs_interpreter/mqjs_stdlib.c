@@ -395,8 +395,16 @@ static const JSPropDef js_ir[] = {
     JS_CFUNC_DEF("readRaw", 1, native_irReadRaw),
     JS_CFUNC_DEF("transmitFile", 1, native_irTransmitFile),
     JS_CFUNC_DEF("transmit", 3, native_irTransmit),
+    JS_CFUNC_DEF("transmitRaw", 3, native_irTransmitRaw),
+    JS_CFUNC_DEF("sendPronto", 2, native_irSendPronto),
+    JS_CFUNC_DEF("rxStart", 3, native_irRxStart),
+    JS_CFUNC_DEF("rxRead", 0, native_irRxRead),
+    JS_CFUNC_DEF("rxStop", 0, native_irRxStop),
+    JS_CFUNC_DEF("sendAc", 7, native_irSendAc),
+    JS_CFUNC_DEF("info", 0, native_irInfo),
     JS_PROP_END,
 };
+
 
 const JSClassDef js_ir_obj = JS_OBJECT_DEF("IR", js_ir);
 
