@@ -57,7 +57,8 @@ void interpreterHandler(void *pvParameters) {
         mem_size = (max_alloc / 2 < 65536) ? max_alloc - 8192 : 65536;
     } else if (psramAvailable && max_alloc > 1000000) {
         // PSRAM available with plenty of space: allocate up to 512KB for large scripts
-        mem_size = (max_alloc > 4000000) ? 512000 : 256000;
+        mem_size = (max_alloc > 4000000) ? 1048576 : 524288;
+
     } else {
         mem_size = 100000;
     }
@@ -162,7 +163,7 @@ void startInterpreterTask() {
     xTaskCreateUniversal(
         interpreterHandler,          // Task function
         "interpreterHandler",        // Task Name
-        INTERPRETER_TASK_STACK_SIZE, // Stack size
+                (psramFound() && INTERPRETER_TASK_STACK_SIZE < 32768) ? 32768 : INTERPRETER_TASK_STACK_SIZE, // Stack size
         NULL,                        // Task parameters
         2,                           // Task priority (0 to 3), loopTask has priority 2.
         &interpreterTaskHandler,     // Task handle
