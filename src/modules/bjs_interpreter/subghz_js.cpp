@@ -393,6 +393,47 @@ JSValue native_subghzSetModem(JSContext *ctx, JSValue *this_val, int argc, JSVal
     return JS_NewBool(true);
 }
 
+// Le um pacote do FIFO sem passar de maxOut bytes.
+// Nao usa ELECHOUSE ReceiveData(): ela trata o 1o byte como tamanho mesmo em pacote
+// fixo e copia ate 255 bytes sem limite, estourando o buffer de quem chama.
+// Retorna: >0 bytes lidos, 0 nada recebido, -1 tamanho invalido (descartar o FIFO).
+static int ccReadPacket(uint8_t *out, int maxOut) {
+    if ((ELECHOUSE_cc1101.SpiReadStatus(0x3B) & 0x7F) == 0) return 0; // RXBYTES
+
+    // PKTCTRL0[1:0]: 0 = tamanho fixo, 1 = variavel, 2 = infinito
+    const uint8_t lenMode = ELECHOUSE_cc1101.SpiReadReg(0x08) & 0x03;
+    int need = maxOut;
+    if (lenMode == 1) {
+        need = ELECHOUSE_cc1101.SpiReadReg(0x3F); // 1o byte do pacote = tamanho
+        if (need == 0 || need > maxOut) return -1;
+    } else if (lenMode == 0) {
+        need = ELECHOUSE_cc1101.SpiReadReg(0x06); // PKTLEN
+        if (need == 0 || need > maxOut) need = maxOut;
+    }
+
+    // Espera o pacote terminar de chegar; desiste se o FIFO parar de crescer por 50 ms
+    int avail = 0;
+    int last = -1;
+    uint32_t grewAt = millis();
+    while (true) {
+        const uint8_t rb = ELECHOUSE_cc1101.SpiReadStatus(0x3B);
+        avail = rb & 0x7F;
+        if (avail >= need || (rb & 0x80)) break; // completo ou FIFO cheio
+        if (avail != last) {
+            last = avail;
+            grewAt = millis();
+        } else if (millis() - grewAt > 50) {
+            break;
+        }
+        delay(1);
+    }
+
+    const int n = (avail < need) ? avail : need;
+    if (n <= 0) return -1;
+    if (!ELECHOUSE_cc1101.SpiReadBurstReg(0x3F, out, (uint8_t)n)) return -1;
+    return n;
+}
+
 JSValue native_subghzRxPacket(JSContext *ctx, JSValue *this_val, int argc, JSValue *argv) {
     int timeoutMs = 1500;
     if (argc >= 1) {
@@ -407,13 +448,12 @@ JSValue native_subghzRxPacket(JSContext *ctx, JSValue *this_val, int argc, JSVal
 
     ELECHOUSE_cc1101.SetRx();
     uint32_t start = millis();
-    uint8_t rxBuf[64];
+    uint8_t rxBuf[60];
 
     while ((int32_t)(millis() - start) < timeoutMs) {
-        if (ELECHOUSE_cc1101.CheckRxFifo(10)) {
-            int len = ELECHOUSE_cc1101.ReceiveData(rxBuf);
+        int len = ccReadPacket(rxBuf, sizeof(rxBuf));
+        if (len != 0) {
             if (len > 0) {
-                if (len > 60) len = 60;
                 int rssi = ELECHOUSE_cc1101.getRssi();
                 int lqi  = ELECHOUSE_cc1101.getLqi();
 
@@ -430,10 +470,15 @@ JSValue native_subghzRxPacket(JSContext *ctx, JSValue *this_val, int argc, JSVal
                     hexStr, len, rssi, lqi
                 );
 
-                ELECHOUSE_cc1101.SpiStrobe(0x3A);
+                ELECHOUSE_cc1101.SpiStrobe(0x36); // SIDLE (SFRX so vale em IDLE)
+                ELECHOUSE_cc1101.SpiStrobe(0x3A); // SFRX
                 ELECHOUSE_cc1101.SetRx();
                 return JS_NewString(ctx, json);
             }
+            // Tamanho invalido (ruido): limpa o FIFO e continua escutando
+            ELECHOUSE_cc1101.SpiStrobe(0x36);
+            ELECHOUSE_cc1101.SpiStrobe(0x3A);
+            ELECHOUSE_cc1101.SetRx();
         }
         delay(5);
     }
